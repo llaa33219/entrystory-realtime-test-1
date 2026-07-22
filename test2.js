@@ -1,0 +1,374 @@
+(async () => {
+  if (window.__esLive) clearInterval(window.__esLiveTimer);
+  window.__esLive = true;
+
+  const INTERVAL     = 1000;  // 폴링 간격(ms)
+  const POST_DISPLAY = 10;    // 글 갱신 범위 (상위 N개, 20개로 하면 아래 보이지 않던 10개의 글이 신규 글 판정나서 위에 추가됨. 이거 해결해야할듯.)
+  const CMT_DISPLAY  = 10;    // 댓글 페이지 크기 (사이트 규칙과 동일)
+  const LIST_PATH    = '/community/entrystory/list';
+
+  // ── React fiber 유틸 ──
+  function fiberKeyOf(el) {
+    return Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactContainer$'));
+  }
+  function findQueryClient() {
+    const li = document.querySelector('ul:has(a.like) > li') || document.body;
+    let f = li[fiberKeyOf(li)];
+    while (f) {
+      const v = f.memoizedProps && f.memoizedProps.value;
+      if (v && typeof v.getQueryCache === 'function' && typeof v.setQueryData === 'function') return v;
+      f = f.return;
+    }
+  }
+  function findOpenCommentTargets() {
+    const li = document.querySelector('ul:has(a.like) > li');
+    if (!li) return null;
+    let root = li[fiberKeyOf(li)];
+    if (!root) return null;
+    while (root.return) root = root.return;
+    const open = new Set();
+    const stack = [root];
+    while (stack.length) {
+      const f = stack.pop();
+      const p = f.memoizedProps;
+      if (p && typeof p.visible === 'boolean' && typeof p.target === 'string'
+          && typeof p.onClickFold === 'function') {
+        if (p.visible) open.add(p.target);
+      }
+      if (f.child) stack.push(f.child);
+      if (f.sibling) stack.push(f.sibling);
+    }
+    return open;
+  }
+
+  const qc = findQueryClient();
+  if (!qc) return 'QueryClient not found';
+
+  const csrf = JSON.parse(document.getElementById('__NEXT_DATA__').textContent)
+                 .props.initialProps.csrfToken;
+  const HEADERS = { 'Content-Type': 'application/json',
+                    'x-client-type': 'Client',
+                    'CSRF-Token': csrf };
+
+  const IMG = `id name label { ko en ja vn } filename imageType
+               dimension { width height } trimmed { filename width height }`;
+  const USER = `id nickname profileImage { ${IMG} } status { following follower }
+                description role mark { ${IMG} }`;
+
+  async function gql(op, query, variables) {
+    const r = await fetch(`/graphql/${op}`, {
+      method: 'POST', credentials: 'include', headers: HEADERS,
+      body: JSON.stringify({ query, variables })
+    });
+    const j = await r.json();
+    if (j.errors) throw new Error(j.errors[0].message);
+    return j.data;
+  }
+
+  // ══ 글: URL 파라미터 추적 ══
+  function currentListParams() {
+    const p = new URLSearchParams(location.search);
+    return {
+      sort:  p.get('sort') || 'created',
+      term:  p.get('term') || 'all',
+      query: p.get('query') || null,
+    };
+  }
+
+  function findPostQueries() {
+    return qc.getQueryCache().findAll()
+      .filter(q => Array.isArray(q.queryKey) && q.queryKey[0] === 'SELECT_ENTRYSTORY');
+  }
+
+  function findPostQuery() {
+    const { sort, term, query } = currentListParams();
+    const qs = findPostQueries();
+    return qs.find(q => q.queryKey[1] === sort && q.queryKey[2] === term && (q.queryKey[3] ?? null) === query)
+        || qs.find(q => { try { return q.isActive ? q.isActive() : false; } catch { return false; } })
+        || qs[0] || null;
+  }
+
+  const POST_Q = `query SELECT_ENTRYSTORY($pageParam: PageParam, $query: String, $user: String, $category: String, $term: String, $prefix: String, $progress: String, $discussType: String, $searchType: String, $searchAfter: JSON, $tag: String) {
+    discussList(pageParam: $pageParam, query: $query, user: $user, category: $category, term: $term, prefix: $prefix, progress: $progress, discussType: $discussType, searchType: $searchType, searchAfter: $searchAfter, tag: $tag) {
+      total
+      list {
+        id content created commentsLength likesLength isLike
+        user { ${USER} }
+        image { ${IMG} }
+        sticker { ${IMG} }
+      }
+      searchAfter
+    }
+  }`;
+
+  async function fetchLatestPosts() {
+    const { sort, term, query } = currentListParams();
+    const d = await gql('SELECT_ENTRYSTORY', POST_Q, {
+      query, category: 'free', discussType: 'entrystory', searchType: 'scroll',
+      term, pageParam: { display: POST_DISPLAY, sort } });
+    return d.discussList;
+  }
+
+  function upsertPosts(queryKey, dl, allowPrepend) {
+    let added = 0, updated = 0;
+    qc.setQueryData(queryKey, (old) => {
+      if (!old?.pages?.length) return old;
+      const freshById = new Map(dl.list.map(p => [p.id, p]));
+      let dirty = false;
+      const pages = old.pages.map(pg => {
+        const c = pg.discussList;
+        let touched = false;
+        const list = c.list.map(p => {
+          const f = freshById.get(p.id);
+          if (!f) return p;
+          freshById.delete(p.id);
+          const merged = { ...p, ...f };
+          if (p.content === merged.content && p.likesLength === merged.likesLength &&
+              p.commentsLength === merged.commentsLength && p.isLike === merged.isLike) return p;
+          touched = true; updated++;
+          return merged;
+        });
+        if (!touched) return pg;
+        dirty = true;
+        return { ...pg, discussList: { ...c, list } };
+      });
+      let out = pages;
+      if (allowPrepend) {
+        const fresh = dl.list.filter(p => freshById.has(p.id));
+        if (fresh.length) {
+          added = fresh.length; dirty = true;
+          out = [...pages];
+          const d0 = out[0].discussList;
+          out[0] = { ...out[0], discussList: { ...d0, list: [...fresh, ...d0.list] } };
+        }
+      }
+      if (out[0].discussList.total !== dl.total) {
+        dirty = true;
+        if (out === pages) out = [...pages];
+        const d0 = out[0].discussList;
+        out[0] = { ...out[0], discussList: { ...d0, total: dl.total } };
+      }
+      return dirty ? { ...old, pages: out } : old;
+    });
+    return { added, updated };
+  }
+
+  function updatePostCommentCount(postId, total) {
+    for (const q of findPostQueries()) {
+      qc.setQueryData(q.queryKey, (old) => {
+        if (!old?.pages?.length) return old;
+        let dirty = false;
+        const pages = old.pages.map(pg => {
+          const dl = pg.discussList;
+          const i = dl.list.findIndex(p => p.id === postId);
+          if (i === -1 || dl.list[i].commentsLength === total) return pg;
+          dirty = true;
+          const list = [...dl.list];
+          list[i] = { ...list[i], commentsLength: total };
+          return { ...pg, discussList: { ...dl, list } };
+        });
+        return dirty ? { ...old, pages } : old;
+      });
+    }
+  }
+
+  // ══ 댓글 ══
+  const CMT_Q = `query SELECT_COMMENTS($pageParam: PageParam, $target: String, $searchAfter: JSON, $likesLength: Int, $groupId: ID) {
+    commentList(pageParam: $pageParam, target: $target, searchAfter: $searchAfter, likesLength: $likesLength, groupId: $groupId) {
+      total searchAfter
+      list {
+        id user { ${USER} } content created removed blamed blamedBy
+        commentsLength likesLength isLike hide pinned
+        image { ${IMG} } sticker { ${IMG} }
+      }
+    }
+  }`;
+
+  async function fetchComments(postId, variables) {
+    return (await gql('SELECT_COMMENTS', CMT_Q, { target: postId, ...variables })).commentList;
+  }
+
+  function syncCommentPages(old, { toUpdate, fresh, total, desc }) {
+    if (!old?.pages?.length) return { data: old, updatedN: 0, appendedN: 0, overflowN: 0 };
+    let updatedN = 0, appendedN = 0, overflowN = 0;
+    let dirty = false;
+    const byId = new Map(toUpdate.map(c => [c.id, c]));
+
+    let pages = old.pages.map(pg => {
+      const cl = pg.commentList;
+      let touched = cl.total !== total;
+      const list = cl.list.map(c => {
+        const f = byId.get(c.id);
+        if (!f) return c;
+        const merged = { ...c, ...f };
+        if (JSON.stringify(c) === JSON.stringify(merged)) return c;
+        touched = true; updatedN++;
+        return merged;
+      });
+      if (!touched) return pg;
+      dirty = true;
+      return { ...pg, commentList: { ...cl, total, list } };
+    });
+
+    if (fresh.length) {
+      const cur = new Set(pages.flatMap(pg => pg.commentList.list.map(c => c.id)));
+      const rf = fresh.filter(c => !cur.has(c.id));
+      if (rf.length) {
+        dirty = true;
+        pages = pages.map(pg => ({ ...pg, commentList: { ...pg.commentList, list: [...pg.commentList.list] } }));
+        if (desc) {
+          for (const f of rf) {
+            pages[0].commentList.list.unshift(f); appendedN++;
+            for (let i = 0; pages[i].commentList.list.length > CMT_DISPLAY; i++) {
+              const x = pages[i].commentList.list.pop();
+              pages[i].commentList.searchAfter = x.id;
+              if (pages[i + 1]) pages[i + 1].commentList.list.unshift(x);
+              else pages.push({ commentList: { total, searchAfter: null, list: [x] } });
+            }
+          }
+        } else {
+          const cl = pages[pages.length - 1].commentList;
+          const room = CMT_DISPLAY - cl.list.length;
+          const fit = rf.slice(0, Math.max(room, 0));
+          if (fit.length) { cl.list.push(...fit); appendedN += fit.length; }
+          const overflow = rf.slice(fit.length);
+          if (overflow.length) { overflowN = overflow.length; cl.searchAfter = overflow[0].id; }
+        }
+      }
+    }
+    return { data: dirty ? { ...old, pages } : old, updatedN, appendedN, overflowN };
+  }
+
+  async function syncComments(q) {
+    const postId = q.queryKey[1];
+    const data = q.state.data;
+    if (!data?.pages?.length) return null;
+    const loaded = data.pages.flatMap(p => p.commentList.list);
+    const desc = q.queryKey[2] === 'created';   // createdAsc=오름차순 / created=내림차순
+
+    // ★ 빈 스레드 복구: 댓글 0개일 때 열린 댓글창은 캐시가 "빈 페이지"만 가져서
+    //   이후 댓글이 달려도 표시가 안 됨 → 첫 페이지를 직접 채워넣기
+    if (!loaded.length) {
+      const dl0 = await fetchComments(postId, {
+        pageParam: { display: CMT_DISPLAY, sort: 'created', order: desc ? -1 : 1 } });
+      if (!dl0.list.length) return null;
+      qc.setQueryData(q.queryKey, { pages: [{ commentList: dl0 }], pageParams: [undefined] });
+      updatePostCommentCount(postId, dl0.total);
+      return { updated: 0, appended: dl0.list.length, overflowN: 0, total: dl0.total, refilled: true };
+    }
+
+    const known = new Set(loaded.map(c => c.id));
+    const lastLoaded = loaded.reduce((a, c) => (c.id > a.id ? c : a));
+
+    let win, total;
+    if (desc) {
+      const dl = await fetchComments(postId, { pageParam: { display: CMT_DISPLAY * 2, sort: 'created', order: -1 } });
+      win = [...dl.list].reverse();
+      total = dl.total;
+    } else {
+      let dl = await fetchComments(postId, { searchAfter: lastLoaded.id,
+        pageParam: { display: CMT_DISPLAY, sort: 'created', order: 1 } });
+      if (!dl.list.length) {
+        dl = await fetchComments(postId, { pageParam: { display: CMT_DISPLAY, sort: 'created', order: -1 } });
+        win = [...dl.list].reverse();
+      } else {
+        win = dl.list;
+      }
+      total = dl.total;
+    }
+
+    const toUpdate = win.filter(c => known.has(c.id));
+    const fresh = win.filter(c => !known.has(c.id) && c.id > lastLoaded.id);
+
+    let res;
+    qc.setQueryData(q.queryKey, (old) => {
+      res = syncCommentPages(old, { toUpdate, fresh, total, desc });
+      return res.data;
+    });
+
+    updatePostCommentCount(postId, total);
+    return { ...res, total };
+  }
+
+  async function watchComments() {
+    const openIds = findOpenCommentTargets();
+    const queries = qc.getQueryCache().findAll()
+      .filter(q => Array.isArray(q.queryKey) && q.queryKey[0] === 'SELECT_COMMENTLIST')
+      .filter(q => {
+        try {
+          if (openIds) return openIds.has(q.queryKey[1]);
+          return (q.isActive ? q.isActive() : true);
+        } catch { return true; }
+      });
+    for (const q of queries) {
+      try {
+        const res = await syncComments(q);
+        if (res && (res.appended || res.updated || res.overflowN)) {
+          const parts = [];
+          if (res.refilled)  parts.push(`스레드 채움 ${res.appended}개`);
+          else if (res.appended) parts.push(`새 댓글 ${res.appended}개 표시`);
+          if (res.updated)   parts.push(`기존 댓글 갱신 ${res.updated}개`);
+          if (res.overflowN) parts.push(`더보기로 ${res.overflowN}개 대기`);
+          console.log(`[댓글] ${q.queryKey[1].slice(-6)} ${parts.join(', ')}`);
+        }
+      } catch (e) { console.warn('[댓글] 실패', q.queryKey[1]?.slice(-6), e); }
+    }
+    return queries.length;
+  }
+
+  // ══ 진단: 콘솔에서 __esLiveDebug() 실행 ══
+  window.__esLiveDebug = async () => {
+    const prm = currentListParams();
+    console.log('⓪ 현재 URL 파라미터:', `sort=${prm.sort} term=${prm.term} query=${prm.query ?? '(없음)'}`,
+      '| 목록 페이지:', location.pathname === LIST_PATH ? 'O' : `X (${location.pathname})`);
+    const pq = findPostQuery();
+    console.log('⓪ 매칭된 글 쿼리키:', pq ? JSON.stringify(pq.queryKey) : '없음');
+    const open = findOpenCommentTargets();
+    console.log('① 열린 댓글창(fiber):', open ? [...open].map(id => id.slice(-6)) : '탐지 실패 → isActive 폴백');
+    const qs = qc.getQueryCache().findAll()
+      .filter(q => Array.isArray(q.queryKey) && q.queryKey[0] === 'SELECT_COMMENTLIST');
+    for (const q of qs) {
+      const d = q.state.data;
+      const lp = d?.pages?.[d.pages.length - 1]?.commentList;
+      console.log(`② 쿼리 ${q.queryKey[1]?.slice(-6)} [${q.queryKey[2]}]`,
+        '| 페이지별:', d?.pages?.map(p => p.commentList.list.length),
+        '| total:', lp?.total,
+        '| searchAfter:', lp?.searchAfter ? String(lp.searchAfter).slice(-6) : 'null',
+        '| 버튼 조건:', !!(lp?.searchAfter && (d?.pages?.length ?? 0) * CMT_DISPLAY < (lp?.total ?? 0)));
+    }
+    const target = open && [...open][0];
+    if (target) {
+      const dl = await fetchComments(target, { pageParam: { display: 5, sort: 'created', order: -1 } });
+      console.log('③ 서버 최신 댓글:', dl.total, '개 중 최신 →',
+        dl.list.map(c => `${c.id.slice(-6)} "${(c.content || '').slice(0, 15)}"`));
+    }
+  };
+
+  const prm0 = currentListParams();
+  console.log('[실시간] 시작 —', `sort=${prm0.sort} term=${prm0.term} query=${prm0.query ?? '(없음)'}`);
+
+  let tick = 0;
+  window.__esLiveTimer = setInterval(async () => {
+    if (location.pathname === LIST_PATH) {
+      try {
+        const pq = findPostQuery();
+        if (pq) {
+          const dl = await fetchLatestPosts();
+          const { sort } = currentListParams();
+          const { added, updated } = upsertPosts(pq.queryKey, dl, sort === 'created');
+          const parts = [];
+          if (added)   parts.push(`새 글 ${added}개`);
+          if (updated) parts.push(`갱신 ${updated}개`);
+          if (parts.length) console.log(`[실시간] 글(${sort}): ${parts.join(', ')}`);
+        }
+      } catch (e) { console.warn('[실시간] 글 실패', e); }
+    }
+    let watching = 0;
+    try { watching = (await watchComments()) ?? 0; }
+    catch (e) { console.warn('[실시간] 댓글 감시 실패', e); }
+    if (++tick % 15 === 0) console.log(`[실시간] 동작 중 — 열린 댓글창 ${watching}개 감시`);
+  }, INTERVAL);
+
+  return `live @ ${INTERVAL}ms (빈 스레드 복구 포함 — __esLiveDebug()로 진단)`;
+})();
+// 중지: clearInterval(window.__esLiveTimer); window.__esLive = false;
